@@ -1,0 +1,133 @@
+sequenceDiagram
+    participant CLI as CLI/User
+    participant BM as BackupManager
+    participant Driver as MysqldumpDriver/PdoDriver
+    participant Comp as Compressor
+    participant SM as StorageManager
+    participant FS as Flysystem
+    participant Event as Event System
+    participant DB as Database
+
+    Note over CLI,DB: === 备份流程 (backup) ===
+
+    CLI->>BM: backup(options)
+    BM->>BM: resolveDriver()（mysqldump 探测/连接失败自动降级 PDO）
+
+    alt mysqldump available
+        BM->>Driver: new MysqldumpDriver(dbConfig)
+        Driver->>Driver: detectMysqldump()
+        Driver->>DB: connect (PDO)
+    else fallback
+        BM->>Driver: new PdoDriver(dbConfig)
+        Driver->>DB: connect (PDO)
+    end
+
+    Driver->>DB: SHOW FULL TABLES WHERE Table_type='BASE TABLE'
+    DB-->>Driver: table list
+    Driver-->>BM: filtered tables
+
+    BM->>Event: trigger(BeforeBackup)
+    BM->>Driver: disableForeignKeys()
+
+    loop for each table
+        BM->>Driver: exportCreateTable(table)
+        Driver->>DB: SHOW CREATE TABLE / mysqldump --no-data
+        DB-->>Driver: CREATE TABLE SQL
+
+        loop chunked export (chunk_size)
+            BM->>Driver: exportData(table, offset, chunkSize)
+            Driver->>DB: SELECT ... ORDER BY pk LIMIT / mysqldump --where "1=1 ORDER BY pk LIMIT offset,size"
+            DB-->>Driver: INSERT SQL chunk
+            BM->>BM: append temp .sql + countInsertRows()
+        end
+
+        BM->>Event: trigger(AfterTableBackup)
+    end
+
+    BM->>Driver: enableForeignKeys()
+    BM->>Comp: compress(tempFiles, localZipPath, level, true)
+    Comp-->>BM: zipFilePath (chmod 0600)
+
+    BM->>SM: copyToAll(zipFilePath, zipFileName, destinations)
+    SM->>FS: writeStream() per remote disk
+    alt any remote failed
+        BM-->>CLI: throw RemoteTransferException
+    end
+
+    alt destinations contains local
+        BM->>Event: trigger(AfterBackup(localPath))
+        BM-->>CLI: local zip path
+    else remote only
+        BM->>BM: unlink local staging
+        BM->>Event: trigger(AfterBackup(disk://filename))
+        BM-->>CLI: disk://filename
+    end
+
+    Note over CLI,DB: === 还原流程 (restore) ===
+
+    CLI->>BM: restore(file, options)
+
+    alt remote protocol (sftp://, s3://, ftp:// disk name)
+        BM->>SM: copyToLocal(disk, path, localTempFile)
+        SM->>FS: readStream()
+        FS-->>SM: stream
+        SM-->>BM: localTempFile
+    end
+
+    BM->>Comp: verify(zipFile)
+    BM->>Event: trigger(BeforeRestore)
+    BM->>Comp: extract(zipFile, extractDir)
+    Comp-->>BM: root-level .sql files (filtered by --tables)
+
+    BM->>Driver: resolveDriver()
+    BM->>Driver: disableForeignKeys()
+
+    opt dropTables
+        loop each table
+            BM->>Driver: importSql("DROP TABLE IF EXISTS `table`")
+        end
+    end
+
+    loop each .sql file
+        opt force mode
+            BM->>Driver: backupTable(table, bakFile)
+            Note right of BM: 备份失败立即中止
+            BM->>Driver: importSql("DROP TABLE IF EXISTS `table`")
+        end
+        BM->>Driver: importFile(sqlFile)
+        Driver->>DB: execute SQL statements
+        opt import failed and bakFile exists
+            BM->>Driver: importFile(bakFile)
+        end
+    end
+
+    BM->>Driver: enableForeignKeys()
+    BM->>Event: trigger(AfterRestore)（仅成功路径）
+    BM->>BM: finally 清理 extractDir / tmpZipDir
+    BM-->>CLI: true
+
+    Note over CLI,DB: === 清理流程 (clean) ===
+
+    CLI->>BM: cleanWithResult()
+    BM->>SM: allDisks()
+
+    loop each disk
+        BM->>SM: listContents(disk, '', false)
+        SM-->>BM: file listing（异常上抛）
+        BM->>BM: classifyByDate() / markExpired()
+        loop each expired file
+            BM->>SM: delete(disk, path)
+            SM->>FS: delete(path)
+        end
+    end
+
+    BM-->>CLI: {deleted, errors}（CLI 有错误时退出码 1）
+
+    Note over CLI,DB: === 迁移流程 (migrate) ===
+
+    CLI->>BM: migrate(source, options)
+    BM->>SM: copyToLocal / copy local file -> tmp
+    BM->>BM: restore(tmpZip, options)
+    BM->>BM: move to local backup root (backup_*.zip, unique)
+    BM->>BM: cleanup tmpDir
+    BM-->>CLI: local zip path
